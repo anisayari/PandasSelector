@@ -2,6 +2,8 @@ import unittest
 
 import pandas as pd
 from sklearn.base import clone
+from sklearn.exceptions import NotFittedError
+from sklearn.linear_model import LinearRegression
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 
@@ -74,6 +76,71 @@ class SelectorTests(unittest.TestCase):
             PandasSelector(columns="age", return_vector=False), StandardScaler()
         )
         self.assertEqual(clone(pipeline).fit_transform(self.frame).tolist(), [[-1.0], [1.0]])
+
+    def test_reordered_numeric_labels_cannot_silently_change_predictions(self):
+        frame = pd.DataFrame({0: [0, 1, 2, 3], 1: [0, 100, 0, 100]})
+        pipeline = make_pipeline(
+            PandasSelector(columns=[0, 1], return_vector=False), LinearRegression()
+        ).fit(frame, [0, 1, 2, 3])
+        expected = pipeline.predict(frame)
+        self.assertEqual(pipeline.predict(frame[[1, 0]]).tolist(), expected.tolist())
+        self.assertEqual(expected.round().tolist(), [0, 1, 2, 3])
+
+    def test_feature_names_and_refit_follow_the_training_schema(self):
+        selector = PandasSelector(columns=["weight", "age"], return_vector=False)
+        with self.assertRaises(NotFittedError):
+            selector.get_feature_names_out()
+        selector.fit(self.frame)
+        self.assertEqual(selector.n_features_in_, 3)
+        self.assertEqual(selector.feature_names_in_.tolist(), self.frame.columns.tolist())
+        self.assertEqual(selector.get_feature_names_out().tolist(), ["age", "weight"])
+        with self.assertRaisesRegex(ValueError, "match"):
+            selector.get_feature_names_out(["weight", "a", "age"])
+        reordered = self.frame[["weight", "age"]].assign(other=2)
+        pd.testing.assert_frame_equal(selector.transform(reordered), self.frame[["age", "weight"]])
+        self.assertFalse(hasattr(clone(selector), "n_features_in_"))
+        selector.set_params(columns=[1]).fit(self.frame.set_axis([1, 2, 3], axis=1))
+        self.assertFalse(hasattr(selector, "feature_names_in_"))
+        self.assertEqual(selector.get_feature_names_out().tolist(), ["x0"])
+        self.assertEqual(selector.get_feature_names_out(["age", "a", "weight"]).tolist(), ["age"])
+        with self.assertRaisesRegex(ValueError, "one name"):
+            selector.get_feature_names_out(["age"])
+
+    def test_dtype_and_inverse_selection_drift_fail_before_prediction(self):
+        with self.assertRaisesRegex(ValueError, "changed since fit"):
+            selector = PandasSelector(dtype="float64").fit(self.frame)
+            selector.transform(self.frame.astype({"age": "float64", "weight": "int64"}))
+        with self.assertRaisesRegex(ValueError, "changed since fit"):
+            selector = PandasSelector(columns="a", inverse=True).fit(self.frame)
+            selector.transform(self.frame.assign(added=1))
+
+    def test_duplicate_labels_can_be_reused_but_not_ambiguously_reordered(self):
+        frame = self.frame.copy()
+        frame.columns = ["a", "a", "b"]
+        selector = PandasSelector(columns="a").fit(frame)
+        pd.testing.assert_frame_equal(selector.transform(frame.copy()), frame.iloc[:, :2])
+        for order in [[0, 2, 1], [1, 0, 2]]:
+            with self.assertRaisesRegex(ValueError, "Duplicate"):
+                selector.transform(frame.iloc[:, order])
+
+    def test_multiindex_reordering_keeps_exact_training_labels(self):
+        frame = self.frame.copy()
+        frame.columns = pd.MultiIndex.from_tuples(
+            [("person", "age"), ("person", "name"), ("size", "weight")]
+        )
+        selector = PandasSelector(columns=[("person", "age"), ("size", "weight")]).fit(frame)
+        pd.testing.assert_frame_equal(selector.transform(frame.iloc[:, ::-1]), frame.iloc[:, [0, 2]])
+        self.assertEqual(selector.get_feature_names_out().tolist(), ["x0", "x2"])
+
+    def test_pipeline_feature_names_and_index_are_kept(self):
+        pipeline = make_pipeline(
+            PandasSelector(columns=["age", "weight"], return_vector=False), StandardScaler()
+        ).fit(self.frame)
+        self.assertEqual(pipeline.get_feature_names_out().tolist(), ["age", "weight"])
+        selector = pipeline[0]
+        if hasattr(selector, "set_output"):
+            selector.set_output(transform="pandas")
+            pd.testing.assert_frame_equal(selector.transform(self.frame), self.frame[["age", "weight"]])
 
     def test_rejects_non_dataframe(self):
         with self.assertRaises(TypeError):
