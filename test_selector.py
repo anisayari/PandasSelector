@@ -44,6 +44,31 @@ class SelectorTests(unittest.TestCase):
             PandasSelector(dtype="float64").transform(frame), frame.iloc[:, 1]
         )
 
+    def test_multiindex_requires_a_complete_column_label(self):
+        frame = self.frame.copy()
+        frame.columns = pd.MultiIndex.from_tuples(
+            [("person", "age"), ("person", "name"), ("size", "weight")]
+        )
+        result = PandasSelector(columns=("person", "age")).transform(frame)
+        pd.testing.assert_series_equal(result, frame.iloc[:, 0])
+        multiple = PandasSelector(columns=[("size", "weight"), ("person", "age")])
+        pd.testing.assert_frame_equal(multiple.transform(frame), frame.iloc[:, [0, 2]])
+        with self.assertRaises(KeyError):
+            PandasSelector(columns="person").transform(frame)
+
+    def test_tuple_sequences_and_flat_tuple_labels(self):
+        selector = PandasSelector(columns=("age", "weight"))
+        pd.testing.assert_frame_equal(selector.transform(self.frame), self.frame.iloc[:, [0, 2]])
+        frame = self.frame.copy()
+        frame.columns = [("age", "weight"), "a", "weight"]
+        pd.testing.assert_series_equal(selector.transform(frame), frame.iloc[:, 0])
+
+    def test_one_shot_selector_cannot_silently_change_between_calls(self):
+        selector = PandasSelector(columns=iter(["age"]))
+        for _ in range(2):
+            with self.assertRaisesRegex(TypeError, "reusable"):
+                selector.transform(self.frame)
+
     def test_two_dimensional_input_for_sklearn(self):
         pipeline = make_pipeline(
             PandasSelector(columns="age", return_vector=False), StandardScaler()
