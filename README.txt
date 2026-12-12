@@ -26,6 +26,14 @@ wrong features to the next estimator. Refit the pipeline when the intended
 schema changes. Calling `transform` directly without fitting keeps the
 original one-off behavior and uses input order.
 
+The selector compares complete column keys. For a timestamp, period,
+duration or interval, pass the actual key, for example
+`PandasSelector(columns=pd.Timestamp("2025-01-01"))`. A partial date,
+a date string or a number inside an interval does not select that column.
+Boolean labels are distinct from integers, including in tuple keys.
+This prevents several training features from being routed to the same
+input position when inference uses a different kind of index.
+
 For repeated labels, preserve the original column order and selected
 dtypes. Reordering two columns with identical names and identical dtypes
 cannot be detected. Give them distinct labels where possible.

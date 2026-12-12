@@ -1,7 +1,10 @@
+import pickle
 import unittest
+from itertools import permutations
 
 import pandas as pd
 from sklearn.base import clone
+from sklearn.compose import ColumnTransformer
 from sklearn.exceptions import NotFittedError
 from sklearn.linear_model import LinearRegression
 from sklearn.pipeline import make_pipeline
@@ -145,3 +148,81 @@ class SelectorTests(unittest.TestCase):
     def test_rejects_non_dataframe(self):
         with self.assertRaises(TypeError):
             PandasSelector().transform([[1, 2]])
+
+    def test_intervals_cannot_impersonate_numeric_features_in_a_fitted_model(self):
+        frame = pd.DataFrame({1: [-10., 30., -10., 30.], 2: [0., 1., 2., 3.]})
+        pipeline = make_pipeline(
+            PandasSelector(dtype="float64", return_vector=False), LinearRegression()
+        ).fit(frame, [0, 1, 2, 3])
+        pipeline = pickle.loads(pickle.dumps(pipeline))
+        # Both integers fall into the first interval. A containment lookup
+        # would silently feed the model the first feature twice.
+        incompatible = frame.set_axis(pd.IntervalIndex.from_breaks([0, 5, 10]), axis=1)
+        with self.assertRaisesRegex(ValueError, "changed since fit"):
+            pipeline.predict(incompatible)
+        self.assertEqual(pipeline.predict(frame[[2, 1]]).round().tolist(), [0, 1, 2, 3])
+
+    def test_typed_column_labels_are_not_parsed_from_strings(self):
+        for columns, text in [
+            (pd.date_range("2025-01-01", periods=3), "2025-01"),
+            (pd.date_range("2025-01-01", periods=3), "2025-01-01"),
+            (pd.period_range("2025-01", periods=3, freq="M"), "2025-01"),
+            (pd.timedelta_range(pd.Timedelta(days=1), periods=3), "1d"),
+        ]:
+            with self.subTest(columns=columns, text=text):
+                frame = self.frame.set_axis(columns, axis=1)
+                selector = PandasSelector(columns=text)
+                with self.assertRaises(KeyError):
+                    selector.fit(frame)
+                with self.assertRaises(KeyError):
+                    selector.check_condition(frame, text)
+                pd.testing.assert_frame_equal(
+                    PandasSelector(columns=text, inverse=True).fit_transform(frame), frame
+                )
+                typed = PandasSelector(columns=columns[0]).fit(frame)
+                self.assertTrue(typed.check_condition(frame, columns[0]))
+                pd.testing.assert_series_equal(typed.transform(frame.iloc[:, ::-1]), frame.iloc[:, 0])
+
+    def test_inference_cannot_convert_strings_or_numbers_to_different_feature_labels(self):
+        for trained, incoming in [
+            (["2025-01-01", "2025-01-02", "2025-01-03"], pd.date_range("2025-01-01", periods=3)),
+            (["1d", "2d", "3d"], pd.timedelta_range(pd.Timedelta(days=1), periods=3)),
+            (["2025-01", "2025-02", "2025-03"], pd.period_range("2025-01", periods=3, freq="M")),
+            ([1, 0, "x"], [True, False, "x"]),
+            ([("group", 1), "x", "y"], [("group", True), "x", "y"]),
+        ]:
+            with self.subTest(trained=trained):
+                selector = PandasSelector(inverse=True).fit(self.frame.set_axis(trained, axis=1))
+                with self.assertRaisesRegex(ValueError, "changed since fit"):
+                    selector.transform(self.frame.set_axis(incoming, axis=1))
+
+    def test_specialized_indexes_after_pickling_and_reordering(self):
+        for columns in [
+            pd.IntervalIndex.from_breaks([0, 5, 10, 15]),
+            pd.date_range("2025-03-29", periods=3, tz="Europe/Paris"),
+            pd.CategoricalIndex(["a", "b", "c"], ordered=True),
+            pd.MultiIndex.from_tuples([("a", 1), ("a", float("nan")), ("b", 2)]),
+            pd.Index([2**53 + 1, 2**53 + 3, 2**53 + 5]),
+            pd.Index([True, False, "c"], dtype=object),
+        ]:
+            with self.subTest(columns=columns):
+                frame = self.frame.set_axis(columns, axis=1)
+                selected = PandasSelector(columns=[columns[2], columns[1]])
+                fitted = pickle.loads(pickle.dumps(clone(selected).fit(frame)))
+                for order in permutations(range(3)):
+                    actual = fitted.transform(frame.iloc[:, list(order)])
+                    pd.testing.assert_frame_equal(actual, frame.iloc[:, [1, 2]], check_freq=False)
+
+    def test_nullable_features_and_repeated_row_index_in_column_transformer(self):
+        frame = pd.DataFrame({
+            "x": pd.array([1, None, 3], dtype="Int64"),
+            "y": pd.array([None, 5, 6], dtype="Int64"),
+            "other": ["one", "two", "three"],
+        }, index=[21, 21, 17])
+        selector = PandasSelector(dtype="Int64", return_vector=False)
+        transformer = ColumnTransformer([("numeric", selector, ["x", "y", "other"])])
+        if not hasattr(transformer, "set_output"):
+            self.skipTest("Pandas output requires scikit-learn 1.2 or newer")
+        transformer.set_output(transform="pandas").fit(frame)
+        expected = frame[["x", "y"]].add_prefix("numeric__")
+        pd.testing.assert_frame_equal(transformer.transform(frame.iloc[:, ::-1]), expected)
